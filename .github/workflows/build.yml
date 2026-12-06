@@ -1,0 +1,76 @@
+name: Build APK from ZIP
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Unzip project and locate it
+        shell: bash
+        run: |
+          set -e
+          WORK="$RUNNER_TEMP/proj"
+          rm -rf "$WORK"; mkdir -p "$WORK"
+          mapfile -t ZIPS < <(find . -maxdepth 4 -type f -iname '*.zip' -not -path './.git/*' | sort)
+          echo "ZIP files found: ${#ZIPS[@]}"
+          printf '%s\n' "${ZIPS[@]}"
+          if [ "${#ZIPS[@]}" -gt 0 ]; then
+            echo "Using: ${ZIPS[0]}"
+            unzip -q -o "${ZIPS[0]}" -d "$WORK"
+          else
+            echo "No zip found, using repository files directly"
+            cp -r . "$WORK"/
+          fi
+          SETTINGS=$(find "$WORK" -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/__MACOSX/*' | awk '{print length($0) " " $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$SETTINGS" ]; then echo "settings.gradle not found"; exit 1; fi
+          ROOT=$(dirname "$SETTINGS")
+          echo "Project root: $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          cd "$ROOT"
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          else
+            gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          fi
+
+      - name: Collect APKs
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find "$ROOT" -type f -name '*.apk' -path '*/build/outputs/*' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
+          ls -la "$GITHUB_WORKSPACE/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: APK
+          path: out/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
