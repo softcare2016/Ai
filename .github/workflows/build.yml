@@ -1,76 +1,229 @@
+
 name: Build APK from ZIP
 
 on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 45
 
-      - uses: actions/setup-java@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
 
-      - uses: gradle/actions/setup-gradle@v3
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null \
+            | sort -V | tail -n 1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found"
+            exit 1
+          fi
+
+          echo "Using: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses \
+            >/dev/null 2>&1 || true
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+          echo "Android SDK setup completed"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: '8.7'
 
-      - name: Unzip project and locate it
+      - name: Extract ZIP and locate Android project
+        id: project
         shell: bash
         run: |
-          set -e
-          WORK="$RUNNER_TEMP/proj"
-          rm -rf "$WORK"; mkdir -p "$WORK"
-          mapfile -t ZIPS < <(find . -maxdepth 4 -type f -iname '*.zip' -not -path './.git/*' | sort)
-          echo "ZIP files found: ${#ZIPS[@]}"
-          printf '%s\n' "${ZIPS[@]}"
-          if [ "${#ZIPS[@]}" -gt 0 ]; then
-            echo "Using: ${ZIPS[0]}"
-            unzip -q -o "${ZIPS[0]}" -d "$WORK"
-          else
-            echo "No zip found, using repository files directly"
-            cp -r . "$WORK"/
+          set -Eeuo pipefail
+
+          WORK="$RUNNER_TEMP/android-project"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          mapfile -t ALL_ZIPS < <(
+            find "$GITHUB_WORKSPACE" \
+              -maxdepth 5 -type f -iname '*.zip' \
+              -not -path '*/.git/*' \
+              | sort
+          )
+
+          VALID_ZIPS=()
+
+          for ZIP in "${ALL_ZIPS[@]}"; do
+            echo "Checking archive: $ZIP"
+
+            if ! unzip -tq "$ZIP" >/dev/null 2>&1; then
+              echo "Skipping invalid ZIP: $ZIP"
+              continue
+            fi
+
+            if unzip -Z1 "$ZIP" 2>/dev/null |
+              grep -Eq '(^|/)settings\.gradle(\.kts)?$' &&
+              unzip -Z1 "$ZIP" 2>/dev/null |
+              grep -Eq '(^|/)app/build\.gradle(\.kts)?$'; then
+
+              VALID_ZIPS+=("$ZIP")
+            fi
+          done
+
+          echo "Valid Android project ZIPs: ${#VALID_ZIPS[@]}"
+
+          if [ "${#VALID_ZIPS[@]}" -gt 1 ]; then
+            echo "::error::Multiple Android project ZIPs found. Keep only one project ZIP."
+            printf '%s\n' "${VALID_ZIPS[@]}"
+            exit 1
           fi
-          SETTINGS=$(find "$WORK" -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/__MACOSX/*' | awk '{print length($0) " " $0}' | sort -n | head -n1 | cut -d' ' -f2-)
-          if [ -z "$SETTINGS" ]; then echo "settings.gradle not found"; exit 1; fi
-          ROOT=$(dirname "$SETTINGS")
+
+          if [ "${#VALID_ZIPS[@]}" -eq 1 ]; then
+            echo "Extracting: ${VALID_ZIPS[0]}"
+            unzip -q "${VALID_ZIPS[0]}" -d "$WORK"
+          else
+            echo "No Android project ZIP found."
+            echo "Trying repository source files."
+
+            tar -cf - \
+              --exclude='.git' \
+              -C "$GITHUB_WORKSPACE" . |
+              tar -xf - -C "$WORK"
+          fi
+
+          mapfile -t SETTINGS < <(
+            find "$WORK" -type f \
+              \( -name 'settings.gradle' \
+              -o -name 'settings.gradle.kts' \) \
+              -not -path '*/__MACOSX/*' \
+              | awk '{ print length($0), $0 }' \
+              | sort -n \
+              | cut -d' ' -f2-
+          )
+
+          if [ "${#SETTINGS[@]}" -eq 0 ]; then
+            echo "::error::No settings.gradle or settings.gradle.kts found."
+            exit 1
+          fi
+
+          ROOT="$(dirname "${SETTINGS[0]}")"
+
+          if [ ! -f "$ROOT/app/build.gradle" ] &&
+             [ ! -f "$ROOT/app/build.gradle.kts" ]; then
+            echo "::error::Android app module not found in $ROOT"
+            exit 1
+          fi
+
           echo "Project root: $ROOT"
-          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
 
       - name: Build debug APK
+        id: build
         shell: bash
+        env:
+          ROOT: ${{ steps.project.outputs.root }}
         run: |
+          set -Eeuo pipefail
+
+          LOG="$GITHUB_WORKSPACE/build.log"
+          touch "$LOG"
+
           cd "$ROOT"
+
+          echo "Project directory: $ROOT"
+          echo "Java version:"
+          java -version
+
+          echo "Gradle build started"
+
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+            ./gradlew \
+              --no-daemon \
+              --stacktrace \
+              --console=plain \
+              assembleDebug 2>&1 | tee "$LOG"
           else
-            gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+            gradle \
+              --no-daemon \
+              --stacktrace \
+              --console=plain \
+              assembleDebug 2>&1 | tee "$LOG"
           fi
 
-      - name: Collect APKs
-        shell: bash
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          find "$ROOT" -type f -name '*.apk' -path '*/build/outputs/*' -exec cp {} "$GITHUB_WORKSPACE/out/" \;
-          ls -la "$GITHUB_WORKSPACE/out"
+          echo "BUILD SUCCESSFUL"
 
-      - uses: actions/upload-artifact@v4
+      - name: Collect APK files
+        if: always()
+        shell: bash
+        env:
+          ROOT: ${{ steps.project.outputs.root }}
+        run: |
+          set -uo pipefail
+
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+
+          if [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
+            find "$ROOT" -type f \
+              -name '*.apk' \
+              -path '*/build/outputs/*' \
+              -print0 |
+            while IFS= read -r -d '' APK; do
+              DEST="$OUT/$(basename "$APK")"
+
+              if [ -e "$DEST" ]; then
+                DEST="$OUT/$(basename "$(dirname "$APK")")-$(basename "$APK")"
+              fi
+
+              cp "$APK" "$DEST"
+              echo "Collected: $DEST"
+            done
+          fi
+
+          echo "Available APK files:"
+          ls -lah "$OUT"
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
         with:
-          name: APK
+          name: Android-APK
           path: out/*.apk
           if-no-files-found: error
+          retention-days: 14
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build logs
         if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: build.log
-          if-no-files-found: ignore
+          name: Android-Build-Logs
+          path: |
+            build.log
+          if-no-files-found: warn
+          retention-days: 14
